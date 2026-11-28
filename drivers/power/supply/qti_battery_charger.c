@@ -301,6 +301,10 @@ struct battery_chg_dev {
 	/* Smart charging: charge fast, but keep battery and skin under a ceiling */
 	struct delayed_work		smart_chg_work;
 	bool				smart_chg_en;
+	/* Smart charging state from the devicetree, restored after force fast */
+	bool				smart_chg_default;
+	/* Force fast charging: no smart charging and no restriction on top */
+	bool				force_fast_chg;
 	int				smart_chg_temp;
 	int				smart_chg_skin_temp;
 	struct smart_chg_sensor		smart_chg_batt;
@@ -1374,7 +1378,7 @@ static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	if (READ_ONCE(bcdev->smart_chg_en))
 		fcc_ua = min_t(u32, fcc_ua, READ_ONCE(bcdev->smart_chg_fcc_ua));
 
-	if (bcdev->restrict_chg_en) {
+	if (bcdev->restrict_chg_en && !READ_ONCE(bcdev->force_fast_chg)) {
 		fcc_ua = min_t(u32, fcc_ua, bcdev->restrict_fcc_ua);
 		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
 	}
@@ -2323,6 +2327,9 @@ static ssize_t smart_chg_store(const struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+	/* Smart charging and force fast charging exclude each other */
+	if (val)
+		WRITE_ONCE(bcdev->force_fast_chg, false);
 	rc = smart_chg_set_enable(bcdev, val);
 
 	return rc < 0 ? rc : count;
@@ -2338,6 +2345,75 @@ static ssize_t smart_chg_show(const struct class *c,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->smart_chg_en);
 }
 static CLASS_ATTR_RW(smart_chg);
+
+/*
+ * Force fast charging: charge at the full current the charger firmware allows,
+ * with smart charging off and any restriction from userspace ignored. The
+ * firmware's own JEITA limits still apply. Turning it off brings smart
+ * charging back if the devicetree turns it on.
+ */
+static int force_fast_chg_set_enable(struct battery_chg_dev *bcdev, bool en)
+{
+	int rc;
+
+	if (en == READ_ONCE(bcdev->force_fast_chg))
+		return 0;
+
+	/*
+	 * The mode always changes. If the firmware is not up to take the new
+	 * current yet, the next charge current write carries it.
+	 */
+	if (en) {
+		WRITE_ONCE(bcdev->force_fast_chg, true);
+		/* Turning smart charging off writes the full current */
+		if (bcdev->smart_chg_en)
+			rc = smart_chg_set_enable(bcdev, false);
+		else
+			rc = __battery_psy_set_charge_current(bcdev,
+					bcdev->thermal_fcc_ua);
+	} else {
+		WRITE_ONCE(bcdev->force_fast_chg, false);
+		if (bcdev->smart_chg_default)
+			rc = smart_chg_set_enable(bcdev, true);
+		else
+			rc = __battery_psy_set_charge_current(bcdev,
+					bcdev->thermal_fcc_ua);
+	}
+
+	if (rc < 0)
+		pr_warn("Force fast charging %s, charge current not set yet, rc=%d\n",
+			en ? "on" : "off", rc);
+
+	return 0;
+}
+
+static ssize_t force_fast_chg_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	bool val;
+	int rc;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	rc = force_fast_chg_set_enable(bcdev, val);
+
+	return rc < 0 ? rc : count;
+}
+
+static ssize_t force_fast_chg_show(const struct class *c,
+				const struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(bcdev->force_fast_chg));
+}
+static CLASS_ATTR_RW(force_fast_chg);
 
 static ssize_t smart_chg_temp_store(const struct class *c,
 				const struct class_attribute *attr,
@@ -2730,6 +2806,7 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_restrict_chg.attr,
 	&class_attr_restrict_cur.attr,
 	&class_attr_smart_chg.attr,
+	&class_attr_force_fast_chg.attr,
 	&class_attr_smart_chg_temp.attr,
 	&class_attr_smart_chg_skin_temp.attr,
 	&class_attr_smart_chg_fcc.attr,
@@ -2784,6 +2861,7 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 
 	bcdev->smart_chg_en = of_property_read_bool(node,
 						"xiaomi,smart-chg-enable");
+	bcdev->smart_chg_default = bcdev->smart_chg_en;
 	bcdev->smart_chg_temp = SMART_CHG_TEMP_DEFAULT;
 	of_property_read_u32(node, "xiaomi,smart-chg-temp",
 			     (u32 *)&bcdev->smart_chg_temp);
