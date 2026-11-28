@@ -574,7 +574,13 @@ static int teo_enable_device(struct cpuidle_driver *drv,
 
 static struct cpuidle_governor teo_governor = {
 	.name =		"teo",
-	.rating =	19,
+	/*
+	 * sky: rate teo above qcom-cpu-lpm (50) so it is the idle governor from
+	 * boot. The cluster domains still power down through genpd's CPU domain
+	 * governor, which works from each CPU's next timer whatever picks the CPU
+	 * states. Switch back at /sys/devices/system/cpu/cpuidle/current_governor.
+	 */
+	.rating =	51,
 	.enable =	teo_enable_device,
 	.select =	teo_select,
 	.reflect =	teo_reflect,
