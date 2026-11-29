@@ -13,6 +13,7 @@
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
 	unsigned int		rate_limit_us;
+	bool			iowait_boost;
 };
 
 struct sugov_policy {
@@ -264,6 +265,16 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 			       unsigned int flags)
 {
 	bool set_iowait_boost = flags & SCHED_CPUFREQ_IOWAIT;
+
+	/*
+	 * sky: storage waits are not a reason to raise the clock. A boost
+	 * doubles on every wakeup from IO up to the top OPP, so background
+	 * syncs, installs and media scans held the clusters at full speed
+	 * while waiting on the disk. A boost left over from before the switch
+	 * decays in sugov_iowait_apply().
+	 */
+	if (!READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost))
+		set_iowait_boost = false;
 
 	/* Reset boost if the CPU appears to have been idle enough */
 	if (sg_cpu->iowait_boost &&
@@ -592,8 +603,32 @@ rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 
 static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 
+static ssize_t iowait_boost_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sprintf(buf, "%u\n", tunables->iowait_boost);
+}
+
+static ssize_t
+iowait_boost_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	bool enable;
+
+	if (kstrtobool(buf, &enable))
+		return -EINVAL;
+
+	WRITE_ONCE(tunables->iowait_boost, enable);
+
+	return count;
+}
+
+static struct governor_attr iowait_boost = __ATTR_RW(iowait_boost);
+
 static struct attribute *sugov_attrs[] = {
 	&rate_limit_us.attr,
+	&iowait_boost.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(sugov);
