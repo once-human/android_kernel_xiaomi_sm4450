@@ -1315,6 +1315,17 @@ config SCHED_CASS
 	  their lowest P-state necessary to satisfy the overall load at any
 	  given moment.
 
+config SCHED_WLT
+	bool "Window based CPU load for schedutil (WALT-lite)"
+	depends on SMP && CPU_FREQ_GOV_SCHEDUTIL && ANDROID_VENDOR_HOOKS && SCHED_WALT=n
+	help
+	  Lets schedutil size the CPU clock on how long tasks ran in the last
+	  few milliseconds, counted in fixed windows the way WALT counts them,
+	  instead of PELT's slowly decaying average. The clock comes down one
+	  window after work ends. Task placement (CASS or EAS) and the
+	  scheduler itself keep using PELT. Tunables are in
+	  /sys/module/wlt/parameters.
+
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
 	select CGROUPS
