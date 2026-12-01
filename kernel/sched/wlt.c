@@ -15,6 +15,12 @@
  * the top of each cluster, where the OPPs cost the most voltage for the least
  * extra work.
  *
+ * While a finger is on the touchscreen, and for input_boost_ms after its last
+ * event, each cluster's clock is held at least at a share of its top clock,
+ * so a scroll or fling starts at a usable speed instead of ramping up from
+ * idle over the first windows. On sky both the little cores (55%) and the A78
+ * pair (50%) land near 1.1 GHz.
+ *
  * Task placement is untouched; CASS and the kernel still use PELT for it.
  *
  * Tunables are in /sys/module/wlt/parameters; mode=0 hands the clock back to
@@ -23,10 +29,12 @@
 #include <linux/arch_topology.h>
 #include <linux/cpufreq.h>
 #include <linux/init.h>
+#include <linux/input.h>
 #include <linux/math64.h>
 #include <linux/moduleparam.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/cputime.h>
+#include <linux/slab.h>
 #include <linux/tracepoint.h>
 #include <trace/events/sched.h>
 #include <trace/hooks/sched.h>
@@ -63,6 +71,107 @@ MODULE_PARM_DESC(zone_pct, "Start of the top zone, in % of the CPU's capacity (0
 static unsigned int zone_headroom_pct = 110;
 module_param(zone_headroom_pct, uint, 0644);
 MODULE_PARM_DESC(zone_headroom_pct, "Clock headroom inside the top zone, in % (100-150)");
+
+static unsigned int input_boost_ms = 250;
+module_param(input_boost_ms, uint, 0644);
+MODULE_PARM_DESC(input_boost_ms, "Hold the touch boost this long after the last touch event, in ms (0 = off, max 1000)");
+
+static unsigned int input_boost_pct = 55;
+module_param(input_boost_pct, uint, 0644);
+MODULE_PARM_DESC(input_boost_pct, "Touch boost floor on the little cores, in % of their top clock (0-100)");
+
+static unsigned int input_boost_big_pct = 50;
+module_param(input_boost_big_pct, uint, 0644);
+MODULE_PARM_DESC(input_boost_big_pct, "Touch boost floor on the big cores, in % of their top clock (0-100)");
+
+static unsigned int input_boost_prime_pct = 50;
+module_param(input_boost_prime_pct, uint, 0644);
+MODULE_PARM_DESC(input_boost_prime_pct, "Touch boost floor on the biggest cores, in % of their top clock (0-100)");
+
+/* sched_clock() until which the touch boost holds */
+static u64 wlt_boost_until;
+
+static void wlt_input_event(struct input_handle *handle, unsigned int type,
+			    unsigned int code, int value)
+{
+	unsigned int ms = min(READ_ONCE(input_boost_ms), 1000U);
+
+	if (ms)
+		WRITE_ONCE(wlt_boost_until, sched_clock() + (u64)ms * NSEC_PER_MSEC);
+}
+
+static int wlt_input_connect(struct input_handler *handler,
+			     struct input_dev *dev, const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int ret;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "wlt";
+
+	ret = input_register_handle(handle);
+	if (ret)
+		goto err_free;
+	ret = input_open_device(handle);
+	if (ret)
+		goto err_unregister;
+	return 0;
+
+err_unregister:
+	input_unregister_handle(handle);
+err_free:
+	kfree(handle);
+	return ret;
+}
+
+static void wlt_input_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+/* Multi-touch screens only */
+static const struct input_device_id wlt_input_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_ABSBIT,
+		.evbit = { BIT_MASK(EV_ABS) },
+		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] = BIT_MASK(ABS_MT_POSITION_X) },
+	},
+	{ },
+};
+
+static struct input_handler wlt_input_handler = {
+	.event		= wlt_input_event,
+	.connect	= wlt_input_connect,
+	.disconnect	= wlt_input_disconnect,
+	.name		= "wlt",
+	.id_table	= wlt_input_ids,
+};
+
+/* Touch boost floor for @cpu's cluster in capacity units, 0 when not boosted */
+static unsigned long wlt_boost_floor(int cpu, u64 now)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu);
+	unsigned int pct;
+
+	if (!READ_ONCE(input_boost_ms) || now >= READ_ONCE(wlt_boost_until))
+		return 0;
+
+	if (cap >= SCHED_CAPACITY_SCALE)
+		pct = READ_ONCE(input_boost_prime_pct);
+	else if (cap >= SCHED_CAPACITY_SCALE / 2)
+		pct = READ_ONCE(input_boost_big_pct);
+	else
+		pct = READ_ONCE(input_boost_pct);
+
+	return cap * min(pct, 100U) / 100;
+}
 
 /*
  * @act with headroom: the cluster's headroom up to the zone, then the smaller
@@ -246,6 +355,7 @@ static void wlt_map_util_freq(void *unused, unsigned long util, unsigned long fr
 
 	if (m == 2)
 		perf = max(perf, util);
+	perf = max(perf, wlt_boost_floor(policy->cpu, now));
 
 	*next_freq = max_t(unsigned long, freq * perf / cap, policy->cpuinfo.min_freq);
 }
@@ -263,6 +373,10 @@ static int __init wlt_init(void)
 		unregister_trace_sched_switch(wlt_sched_switch, NULL);
 		return ret;
 	}
+
+	/* The clock still follows the load without it */
+	if (input_register_handler(&wlt_input_handler))
+		pr_warn("wlt: no touch boost, input handler not registered\n");
 
 	return 0;
 }
