@@ -20,6 +20,8 @@
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
 #include <linux/thermal.h>
+#include <linux/math64.h>
+#include <linux/workqueue.h>
 #include <linux/soc/qcom/qti_pmic_glink.h>
 #include <linux/soc/qcom/battery_charger.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
@@ -241,6 +243,13 @@ struct psy_state {
 	u32			opcode_set;
 };
 
+/* A temperature smart charging keeps under a ceiling, and how fast it rises */
+struct smart_chg_sensor {
+	int				last;		/* decidegrees C */
+	unsigned long			last_jiffies;
+	int				rate;		/* decidegrees C/min, x16 */
+};
+
 struct battery_chg_dev {
 	struct device			*dev;
 	struct class			battery_class;
@@ -289,6 +298,24 @@ struct battery_chg_dev {
 	bool				error_prop;
 	/* Rejections in a row of each battery property by the firmware */
 	u8				batt_rejects[BATT_PROP_MAX];
+	/* Smart charging: charge fast, but keep battery and skin under a ceiling */
+	struct delayed_work		smart_chg_work;
+	bool				smart_chg_en;
+	/* Smart charging state from the devicetree, restored after force fast */
+	bool				smart_chg_default;
+	/* Force fast charging: no smart charging and no restriction on top */
+	bool				force_fast_chg;
+	int				smart_chg_temp;
+	int				smart_chg_skin_temp;
+	struct smart_chg_sensor		smart_chg_batt;
+	struct smart_chg_sensor		smart_chg_skin;
+	const char			*smart_chg_skin_zone;
+	struct thermal_zone_device	*smart_chg_skin_tz;
+	u32				smart_chg_fcc_ua;
+	u32				smart_chg_min_fcc_ua;
+	u32				smart_chg_up_ua;
+	u32				smart_chg_down_ua;
+	u32				smart_chg_gain_ua;
 };
 
 static const int battery_prop_map[BATT_PROP_MAX] = {
@@ -921,6 +948,8 @@ static void battery_chg_check_status_work(struct work_struct *work)
 	kernel_power_off();
 }
 
+static void smart_chg_kick(struct battery_chg_dev *bcdev);
+
 static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
 {
@@ -948,10 +977,12 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 		if (bcdev->shutdown_volt_mv > 0)
 			schedule_work(&bcdev->battery_check_work);
+		smart_chg_kick(bcdev);
 		break;
 	case BC_USB_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
 		schedule_work(&bcdev->usb_type_work);
+		smart_chg_kick(bcdev);
 		break;
 	case BC_WLS_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_WLS];
@@ -1344,7 +1375,10 @@ static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 {
 	int rc;
 
-	if (bcdev->restrict_chg_en) {
+	if (READ_ONCE(bcdev->smart_chg_en))
+		fcc_ua = min_t(u32, fcc_ua, READ_ONCE(bcdev->smart_chg_fcc_ua));
+
+	if (bcdev->restrict_chg_en && !READ_ONCE(bcdev->force_fast_chg)) {
 		fcc_ua = min_t(u32, fcc_ua, bcdev->restrict_fcc_ua);
 		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
 	}
@@ -1394,6 +1428,239 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 		bcdev->thermal_fcc_ua = prev_fcc_ua;
 
 	return rc;
+}
+
+/*
+ * Smart charging
+ *
+ * Charge as fast as the charger firmware allows while holding the battery and
+ * the skin at their ceilings (40 C and 41 C by default) instead of stepping
+ * the current down through fixed thermal levels.
+ *
+ * At any temperature there is an equilibrium charge current: the current at
+ * which the heat the battery makes equals the heat it sheds, so its
+ * temperature holds steady. That current is high in a cool room and low in a
+ * hot one. Rather than guess it, the controller seeks it: every
+ * SMART_CHG_POLL_MS while charging (and on each battery or USB notification
+ * from the charger firmware, which also arrive in suspend) it reads each
+ * sensor, projects its temperature SMART_CHG_HORIZON_MIN minutes ahead from a
+ * smoothed rise rate, and nudges the current by SMART_CHG_GAIN per tenth of a
+ * degree the projection sits below (raise) or above (lower) the ceiling. The
+ * current therefore climbs to the firmware maximum while there is thermal
+ * headroom and settles wherever the projection meets the ceiling, which is
+ * the fastest current that holds the ceiling. The tighter of the battery and
+ * skin limits governs. A rise is capped at SMART_CHG_UP_UA and a fall at
+ * SMART_CHG_DOWN_UA per tick, so it reacts fast to heat and eases back on
+ * gently, and the current never drops below the floor (SMART_CHG_MIN_FCC_UA)
+ * nor, SMART_CHG_PANIC_BAND over a ceiling, stays anywhere but the floor. The
+ * ADSP firmware's own JEITA limits remain underneath as the hard safety net.
+ *
+ * Temperatures are in decidegrees Celsius, as POWER_SUPPLY_PROP_TEMP.
+ */
+#define SMART_CHG_POLL_MS		5000
+#define SMART_CHG_TEMP_DEFAULT		400
+#define SMART_CHG_SKIN_TEMP_DEFAULT	410
+#define SMART_CHG_TEMP_MIN		300
+#define SMART_CHG_TEMP_MAX		450
+/* Drop straight to the floor once a sensor is this far over its ceiling */
+#define SMART_CHG_PANIC_BAND		15
+#define SMART_CHG_HORIZON_MIN		2
+/* Readings closer together than this don't update the rise rate */
+#define SMART_CHG_RATE_MIN_MS		2000
+/* The floor the current is held at or above; 900 mA still charges usefully */
+#define SMART_CHG_MIN_FCC_UA_DEFAULT	900000
+/* uA to move the current per tenth of a degree of projected headroom */
+#define SMART_CHG_GAIN_UA_DEFAULT	30000
+/* Most the current may rise, and fall, in one tick */
+#define SMART_CHG_UP_UA_DEFAULT		2000000
+#define SMART_CHG_DOWN_UA_DEFAULT	1000000
+
+static u32 smart_chg_max_fcc_ua(struct battery_chg_dev *bcdev)
+{
+	return bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX];
+}
+
+static void smart_chg_sensor_reset(struct smart_chg_sensor *s)
+{
+	s->last = INT_MIN;
+	s->rate = 0;
+}
+
+/*
+ * Update @s with @temp and return its projected headroom below @ceiling, in
+ * decidegrees C: positive means the projection is under the ceiling (room to
+ * charge faster), negative means it is over (ease off). INT_MIN means the
+ * sensor is past the panic band and the current should go to the floor.
+ */
+static int smart_chg_headroom(struct smart_chg_sensor *s, int temp, int ceiling)
+{
+	unsigned long now = jiffies;
+	unsigned int dt_ms;
+	int inst, proj;
+
+	if (s->last == INT_MIN) {
+		s->last = temp;
+		s->last_jiffies = now;
+	} else {
+		dt_ms = jiffies_to_msecs(now - s->last_jiffies);
+		if (dt_ms >= SMART_CHG_RATE_MIN_MS) {
+			inst = div_s64((s64)(temp - s->last) * 16 * 60000, dt_ms);
+			/* Exponential average over about four readings */
+			s->rate += (inst - s->rate) / 4;
+			s->last = temp;
+			s->last_jiffies = now;
+		}
+	}
+
+	if (temp >= ceiling + SMART_CHG_PANIC_BAND)
+		return INT_MIN;
+
+	/* Look ahead only while warming; cooling is not credited early */
+	proj = temp + DIV_ROUND_UP(max(s->rate, 0) * SMART_CHG_HORIZON_MIN, 16);
+	return ceiling - proj;
+}
+
+static void smart_chg_apply(struct battery_chg_dev *bcdev, u32 fcc_ua)
+{
+	int rc;
+
+	if (fcc_ua == READ_ONCE(bcdev->smart_chg_fcc_ua))
+		return;
+
+	pr_debug("smart charging: FCC %u -> %u uA\n",
+		 bcdev->smart_chg_fcc_ua, fcc_ua);
+	WRITE_ONCE(bcdev->smart_chg_fcc_ua, fcc_ua);
+
+	/* The thermal limit is the full current when nothing mitigates */
+	rc = __battery_psy_set_charge_current(bcdev, bcdev->thermal_fcc_ua);
+	if (rc < 0)
+		pr_err("smart charging: Failed to set FCC %u uA, rc=%d\n",
+		       fcc_ua, rc);
+}
+
+static void smart_chg_kick(struct battery_chg_dev *bcdev)
+{
+	if (READ_ONCE(bcdev->smart_chg_en))
+		mod_delayed_work(system_power_efficient_wq,
+				 &bcdev->smart_chg_work, 0);
+}
+
+/* The skin temperature in decidegrees C, or INT_MIN without a skin sensor */
+static int smart_chg_read_skin(struct battery_chg_dev *bcdev)
+{
+	struct thermal_zone_device *tz = bcdev->smart_chg_skin_tz;
+	int mdeg;
+
+	if (!bcdev->smart_chg_skin_zone)
+		return INT_MIN;
+
+	/* Thermal zones can register after this driver probes */
+	if (!tz) {
+		tz = thermal_zone_get_zone_by_name(bcdev->smart_chg_skin_zone);
+		if (IS_ERR(tz))
+			return INT_MIN;
+		bcdev->smart_chg_skin_tz = tz;
+	}
+
+	if (thermal_zone_get_temp(tz, &mdeg))
+		return INT_MIN;
+
+	return mdeg / 100;
+}
+
+static void battery_chg_smart_chg_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
+					struct battery_chg_dev, smart_chg_work);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	u32 max_ua = smart_chg_max_fcc_ua(bcdev);
+	u32 min_ua = min(bcdev->smart_chg_min_fcc_ua, max_ua);
+	u32 fcc_ua = bcdev->smart_chg_fcc_ua;
+	int head, skin_head;
+	s64 delta;
+	int temp, rc;
+
+	if (!READ_ONCE(bcdev->smart_chg_en) || !max_ua)
+		return;
+
+	rc = read_property_id(bcdev, pst, BATT_STATUS);
+	if (rc < 0)
+		goto again;
+
+	if (pst->prop[BATT_STATUS] != POWER_SUPPLY_STATUS_CHARGING) {
+		/* Start the next charge at full speed, then wait to be kicked */
+		smart_chg_sensor_reset(&bcdev->smart_chg_batt);
+		smart_chg_sensor_reset(&bcdev->smart_chg_skin);
+		smart_chg_apply(bcdev, max_ua);
+		return;
+	}
+
+	rc = read_property_id(bcdev, pst, BATT_TEMP);
+	if (rc < 0)
+		goto again;
+
+	temp = DIV_ROUND_CLOSEST((int)pst->prop[BATT_TEMP], 10);
+	head = smart_chg_headroom(&bcdev->smart_chg_batt, temp,
+				  bcdev->smart_chg_temp);
+
+	/* The tighter of the battery and skin limits governs; INT_MIN (a sensor
+	 * past its panic band) is tighter than any headroom.
+	 */
+	temp = smart_chg_read_skin(bcdev);
+	if (temp != INT_MIN) {
+		skin_head = smart_chg_headroom(&bcdev->smart_chg_skin, temp,
+					       bcdev->smart_chg_skin_temp);
+		if (head == INT_MIN || skin_head == INT_MIN)
+			head = INT_MIN;
+		else if (skin_head < head)
+			head = skin_head;
+	}
+
+	if (head == INT_MIN) {
+		/* Over the panic band: snap to the floor */
+		delta = (s64)min_ua - fcc_ua;
+	} else {
+		/*
+		 * Seek the equilibrium current: nudge toward the firmware
+		 * maximum while the projection has headroom, and back off when
+		 * it has none, by a step proportional to that headroom.
+		 */
+		delta = (s64)head * bcdev->smart_chg_gain_ua;
+		delta = clamp_t(s64, delta, -(s64)bcdev->smart_chg_down_ua,
+				(s64)bcdev->smart_chg_up_ua);
+	}
+
+	smart_chg_apply(bcdev,
+			(u32)clamp_t(s64, (s64)fcc_ua + delta, min_ua, max_ua));
+
+again:
+	queue_delayed_work(system_power_efficient_wq, &bcdev->smart_chg_work,
+			   msecs_to_jiffies(SMART_CHG_POLL_MS));
+}
+
+static int smart_chg_set_enable(struct battery_chg_dev *bcdev, bool en)
+{
+	int rc;
+
+	if (en == bcdev->smart_chg_en)
+		return 0;
+
+	if (!en) {
+		WRITE_ONCE(bcdev->smart_chg_en, false);
+		cancel_delayed_work_sync(&bcdev->smart_chg_work);
+		rc = __battery_psy_set_charge_current(bcdev,
+				bcdev->thermal_fcc_ua);
+		return rc < 0 ? rc : 0;
+	}
+
+	/* Begin at full speed; the work pulls it back if it gets warm */
+	bcdev->smart_chg_fcc_ua = smart_chg_max_fcc_ua(bcdev);
+	smart_chg_sensor_reset(&bcdev->smart_chg_batt);
+	smart_chg_sensor_reset(&bcdev->smart_chg_skin);
+	WRITE_ONCE(bcdev->smart_chg_en, true);
+	smart_chg_kick(bcdev);
+
+	return 0;
 }
 
 static int battery_psy_get_prop(struct power_supply *psy,
@@ -1591,6 +1858,9 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 			pr_err("Failed to set FCC (%u uA), rc=%d\n",
 				bcdev->last_fcc_ua, rc);
 	}
+
+	/* The charger firmware restarted, so check the temperature again */
+	smart_chg_kick(bcdev);
 
 	if (bcdev->usb_icl_ua) {
 		rc = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
@@ -2045,6 +2315,176 @@ static ssize_t restrict_chg_show(const struct class *c,
 }
 static CLASS_ATTR_RW(restrict_chg);
 
+static ssize_t smart_chg_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	bool val;
+	int rc;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	/* Smart charging and force fast charging exclude each other */
+	if (val)
+		WRITE_ONCE(bcdev->force_fast_chg, false);
+	rc = smart_chg_set_enable(bcdev, val);
+
+	return rc < 0 ? rc : count;
+}
+
+static ssize_t smart_chg_show(const struct class *c,
+				const struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->smart_chg_en);
+}
+static CLASS_ATTR_RW(smart_chg);
+
+/*
+ * Force fast charging: charge at the full current the charger firmware allows,
+ * with smart charging off and any restriction from userspace ignored. The
+ * firmware's own JEITA limits still apply. Turning it off brings smart
+ * charging back if the devicetree turns it on.
+ */
+static int force_fast_chg_set_enable(struct battery_chg_dev *bcdev, bool en)
+{
+	int rc;
+
+	if (en == READ_ONCE(bcdev->force_fast_chg))
+		return 0;
+
+	/*
+	 * The mode always changes. If the firmware is not up to take the new
+	 * current yet, the next charge current write carries it.
+	 */
+	if (en) {
+		WRITE_ONCE(bcdev->force_fast_chg, true);
+		/* Turning smart charging off writes the full current */
+		if (bcdev->smart_chg_en)
+			rc = smart_chg_set_enable(bcdev, false);
+		else
+			rc = __battery_psy_set_charge_current(bcdev,
+					bcdev->thermal_fcc_ua);
+	} else {
+		WRITE_ONCE(bcdev->force_fast_chg, false);
+		if (bcdev->smart_chg_default)
+			rc = smart_chg_set_enable(bcdev, true);
+		else
+			rc = __battery_psy_set_charge_current(bcdev,
+					bcdev->thermal_fcc_ua);
+	}
+
+	if (rc < 0)
+		pr_warn("Force fast charging %s, charge current not set yet, rc=%d\n",
+			en ? "on" : "off", rc);
+
+	return 0;
+}
+
+static ssize_t force_fast_chg_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	bool val;
+	int rc;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	rc = force_fast_chg_set_enable(bcdev, val);
+
+	return rc < 0 ? rc : count;
+}
+
+static ssize_t force_fast_chg_show(const struct class *c,
+				const struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(bcdev->force_fast_chg));
+}
+static CLASS_ATTR_RW(force_fast_chg);
+
+static ssize_t smart_chg_temp_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int val;
+
+	if (kstrtoint(buf, 0, &val) || val < SMART_CHG_TEMP_MIN ||
+	    val > SMART_CHG_TEMP_MAX)
+		return -EINVAL;
+
+	bcdev->smart_chg_temp = val;
+	smart_chg_kick(bcdev);
+
+	return count;
+}
+
+static ssize_t smart_chg_temp_show(const struct class *c,
+				const struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->smart_chg_temp);
+}
+static CLASS_ATTR_RW(smart_chg_temp);
+
+static ssize_t smart_chg_skin_temp_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int val;
+
+	if (kstrtoint(buf, 0, &val) || val < SMART_CHG_TEMP_MIN ||
+	    val > SMART_CHG_TEMP_MAX)
+		return -EINVAL;
+
+	bcdev->smart_chg_skin_temp = val;
+	smart_chg_kick(bcdev);
+
+	return count;
+}
+
+static ssize_t smart_chg_skin_temp_show(const struct class *c,
+				const struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->smart_chg_skin_temp);
+}
+static CLASS_ATTR_RW(smart_chg_skin_temp);
+
+static ssize_t smart_chg_fcc_show(const struct class *c,
+				const struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(bcdev->smart_chg_fcc_ua));
+}
+static CLASS_ATTR_RO(smart_chg_fcc);
+
 static ssize_t fake_soc_store(const struct class *c,
 				const struct class_attribute *attr,
 				const char *buf, size_t count)
@@ -2365,6 +2805,11 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_ship_mode_en.attr,
 	&class_attr_restrict_chg.attr,
 	&class_attr_restrict_cur.attr,
+	&class_attr_smart_chg.attr,
+	&class_attr_force_fast_chg.attr,
+	&class_attr_smart_chg_temp.attr,
+	&class_attr_smart_chg_skin_temp.attr,
+	&class_attr_smart_chg_fcc.attr,
 	&class_attr_usb_real_type.attr,
 	&class_attr_usb_typec_compliant.attr,
 	&class_attr_charge_control_en.attr,
@@ -2414,12 +2859,53 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 	of_property_read_u32(node, "xiaomi,input-suspend-prop",
 			     (u32 *)&bcdev->xm_input_suspend_prop);
 
+	bcdev->smart_chg_en = of_property_read_bool(node,
+						"xiaomi,smart-chg-enable");
+	bcdev->smart_chg_default = bcdev->smart_chg_en;
+	bcdev->smart_chg_temp = SMART_CHG_TEMP_DEFAULT;
+	of_property_read_u32(node, "xiaomi,smart-chg-temp",
+			     (u32 *)&bcdev->smart_chg_temp);
+	bcdev->smart_chg_temp = clamp(bcdev->smart_chg_temp,
+				      SMART_CHG_TEMP_MIN, SMART_CHG_TEMP_MAX);
+	bcdev->smart_chg_min_fcc_ua = SMART_CHG_MIN_FCC_UA_DEFAULT;
+	of_property_read_u32(node, "xiaomi,smart-chg-min-fcc-ua",
+			     &bcdev->smart_chg_min_fcc_ua);
+	bcdev->smart_chg_up_ua = SMART_CHG_UP_UA_DEFAULT;
+	of_property_read_u32(node, "xiaomi,smart-chg-up-ua",
+			     &bcdev->smart_chg_up_ua);
+	if (!bcdev->smart_chg_up_ua)
+		bcdev->smart_chg_up_ua = SMART_CHG_UP_UA_DEFAULT;
+	bcdev->smart_chg_down_ua = SMART_CHG_DOWN_UA_DEFAULT;
+	of_property_read_u32(node, "xiaomi,smart-chg-down-ua",
+			     &bcdev->smart_chg_down_ua);
+	if (!bcdev->smart_chg_down_ua)
+		bcdev->smart_chg_down_ua = SMART_CHG_DOWN_UA_DEFAULT;
+	bcdev->smart_chg_gain_ua = SMART_CHG_GAIN_UA_DEFAULT;
+	of_property_read_u32(node, "xiaomi,smart-chg-gain-ua",
+			     &bcdev->smart_chg_gain_ua);
+	if (!bcdev->smart_chg_gain_ua)
+		bcdev->smart_chg_gain_ua = SMART_CHG_GAIN_UA_DEFAULT;
+	of_property_read_string(node, "xiaomi,smart-chg-skin-zone",
+				&bcdev->smart_chg_skin_zone);
+	bcdev->smart_chg_skin_temp = SMART_CHG_SKIN_TEMP_DEFAULT;
+	of_property_read_u32(node, "xiaomi,smart-chg-skin-temp",
+			     (u32 *)&bcdev->smart_chg_skin_temp);
+	bcdev->smart_chg_skin_temp = clamp(bcdev->smart_chg_skin_temp,
+					   SMART_CHG_TEMP_MIN,
+					   SMART_CHG_TEMP_MAX);
+	smart_chg_sensor_reset(&bcdev->smart_chg_batt);
+	smart_chg_sensor_reset(&bcdev->smart_chg_skin);
+
 	rc = read_property_id(bcdev, pst, BATT_CHG_CTRL_LIM_MAX);
 	if (rc < 0) {
 		pr_err("Failed to read prop BATT_CHG_CTRL_LIM_MAX, rc=%d\n",
 			rc);
 		return rc;
 	}
+
+	/* Nothing limits the charge current until something mitigates */
+	bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
+	bcdev->smart_chg_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
 
 	rc = of_property_count_elems_of_size(node, "qcom,thermal-mitigation",
 						sizeof(u32));
@@ -2675,6 +3161,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
+	INIT_DELAYED_WORK(&bcdev->smart_chg_work, battery_chg_smart_chg_work);
 	bcdev->dev = dev;
 
 	rc = battery_chg_register_panel_notifier(bcdev);
@@ -2753,6 +3240,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 	if (rc < 0)
 		pr_debug("Failed to read charge_control_en, rc = %d\n", rc);
 
+	smart_chg_kick(bcdev);
+
 	return 0;
 error:
 	down_write(&bcdev->state_sem);
@@ -2764,6 +3253,8 @@ error:
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->battery_check_work);
+	bcdev->smart_chg_en = false;
+	cancel_delayed_work_sync(&bcdev->smart_chg_work);
 	complete(&bcdev->ack);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 reg_error:
@@ -2791,6 +3282,8 @@ static int battery_chg_remove(struct platform_device *pdev)
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
+	bcdev->smart_chg_en = false;
+	cancel_delayed_work_sync(&bcdev->smart_chg_work);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 
 	return 0;
