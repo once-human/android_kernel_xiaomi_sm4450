@@ -3596,4 +3596,12 @@ static inline bool cpu_busy_with_softirqs(int cpu)
 #endif /* CONFIG_RT_SOFTIRQ_AWARE_SCHED */
 
 
+#ifdef CONFIG_SCHED_WLT
+void wlt_task_wakeup(struct task_struct *p, int cpu);
+void wlt_task_fork(struct task_struct *p);
+#else
+static inline void wlt_task_wakeup(struct task_struct *p, int cpu) { }
+static inline void wlt_task_fork(struct task_struct *p) { }
+#endif
+
 #endif /* _KERNEL_SCHED_SCHED_H */

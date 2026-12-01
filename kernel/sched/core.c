@@ -3904,6 +3904,7 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 		atomic_dec(&task_rq(p)->nr_iowait);
 	}
 
+	wlt_task_wakeup(p, cpu_of(rq));
 	activate_task(rq, p, en_flags);
 	check_preempt_curr(rq, p, wake_flags);
 
@@ -4653,6 +4654,7 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.sum_exec_runtime		= 0;
 	p->se.prev_sum_exec_runtime	= 0;
 	p->se.nr_migrations		= 0;
+	wlt_task_fork(p);
 	p->se.vruntime			= 0;
 	p->se.vlag			= 0;
 	p->se.slice			= sysctl_sched_base_slice;

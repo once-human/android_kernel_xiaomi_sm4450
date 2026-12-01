@@ -21,6 +21,13 @@
  * idle over the first windows. On sky both the little cores (55%) and the A78
  * pair (50%) land near 1.1 GHz.
  *
+ * Each task also keeps its own run time over the same windows, scaled to the
+ * capacity it ran at. When a task wakes up, the CPU it lands on is clocked for
+ * at least the demand that task showed in its last windows, for up to two
+ * windows. A RenderThread or UI thread that needed 6 ms of an 8 ms window gets
+ * that clock when it wakes, instead of ramping up again from idle while the
+ * frame deadline runs out.
+ *
  * Task placement is untouched; CASS and the kernel still use PELT for it.
  *
  * Tunables are in /sys/module/wlt/parameters; mode=0 hands the clock back to
@@ -87,6 +94,10 @@ MODULE_PARM_DESC(input_boost_big_pct, "Touch boost floor on the big cores, in % 
 static unsigned int input_boost_prime_pct = 50;
 module_param(input_boost_prime_pct, uint, 0644);
 MODULE_PARM_DESC(input_boost_prime_pct, "Touch boost floor on the biggest cores, in % of their top clock (0-100)");
+
+static unsigned int predict = 1;
+module_param(predict, uint, 0644);
+MODULE_PARM_DESC(predict, "Clock a waking task's CPU for the task's recent demand (1, default) or not (0)");
 
 /* sched_clock() until which the touch boost holds */
 static u64 wlt_boost_until;
@@ -215,7 +226,33 @@ struct wlt_cpu {
 	u64 busy_since;	/* a CFS task has run since then, 0 if none is running */
 	u64 cur;	/* scaled CFS run time in the current window */
 	u64 prev;	/* scaled CFS run time in the last complete window */
+	u64 task_in;	/* when the running task was switched in */
+	unsigned long pred;	/* demand of the tasks that woke here, capacity units */
+	u64 pred_until;	/* sched_clock() until which pred holds */
 };
+
+/*
+ * A task's run time in windows, as run time x capacity / 1024 so it compares
+ * across clusters. Kept in the vendor data WALT would use; WALT is not built.
+ */
+struct wlt_task {
+	u64 win_start;
+	u64 cur;
+	u64 prev;
+};
+
+#define WLT_TASK_SLOT	60
+
+static inline struct wlt_task *wlt_task(struct task_struct *p)
+{
+	BUILD_BUG_ON((WLT_TASK_SLOT + 3) * sizeof(u64) > sizeof(p->android_vendor_data1));
+	return (struct wlt_task *)&p->android_vendor_data1[WLT_TASK_SLOT];
+}
+
+void wlt_task_fork(struct task_struct *p)
+{
+	memset(wlt_task(p), 0, sizeof(struct wlt_task));
+}
 
 static DEFINE_PER_CPU(struct wlt_cpu, wlt_cpu);
 
@@ -273,19 +310,88 @@ static void wlt_account(struct wlt_cpu *w, int cpu, u64 now, u64 win)
 	}
 }
 
+static inline bool wlt_counted(struct task_struct *p)
+{
+	if (is_idle_task(p))
+		return false;
+	return READ_ONCE(rt_window) || (!rt_prio(p->prio) && !dl_prio(p->prio));
+}
+
+/* Run time and capacity scaled, as wlt_scale() times the CPU's capacity */
+static inline u64 wlt_task_scale(int cpu, u64 delta)
+{
+	return (wlt_scale(cpu, delta) * arch_scale_cpu_capacity(cpu)) >> SCHED_CAPACITY_SHIFT;
+}
+
+/* Add the run from @start to @now on @cpu to @p's windows */
+static void wlt_task_account(struct task_struct *p, int cpu, u64 start, u64 now, u64 win)
+{
+	struct wlt_task *t = wlt_task(p);
+	u64 ws = wlt_align(now, win);
+
+	if (t->win_start != ws) {
+		t->prev = t->win_start + win == ws ? t->cur : 0;
+		t->cur = 0;
+		t->win_start = ws;
+		if (start < ws) {
+			t->prev += wlt_task_scale(cpu, ws - max(start, ws - win));
+			start = ws;
+		}
+	}
+	t->cur += wlt_task_scale(cpu, now - max(start, ws));
+}
+
+/* @p's demand in capacity units: the busier of its last and current window */
+static unsigned long wlt_task_demand(struct task_struct *p, u64 now, u64 win)
+{
+	struct wlt_task *t = wlt_task(p);
+	u64 ws = wlt_align(now, win), d;
+
+	if (t->win_start == ws)
+		d = max(t->prev, t->cur);
+	else if (t->win_start + win == ws)
+		d = t->cur;
+	else
+		return 0;
+
+	return min_t(u64, div64_u64(d, win), SCHED_CAPACITY_SCALE);
+}
+
+/* Called with @cpu's runqueue locked, before @p is enqueued there */
+void wlt_task_wakeup(struct task_struct *p, int cpu)
+{
+	struct wlt_cpu *w = per_cpu_ptr(&wlt_cpu, cpu);
+	u64 now, win;
+	unsigned long d;
+
+	if (!READ_ONCE(predict) || !wlt_counted(p))
+		return;
+
+	now = sched_clock();
+	win = wlt_window_ns();
+	d = wlt_task_demand(p, now, win);
+	if (!d)
+		return;
+
+	if (now >= w->pred_until)
+		w->pred = 0;
+	WRITE_ONCE(w->pred, max(w->pred, d));
+	WRITE_ONCE(w->pred_until, wlt_align(now, win) + 2 * win);
+}
+
 static void wlt_sched_switch(void *unused, bool preempt, struct task_struct *prev,
 			     struct task_struct *next, unsigned int prev_state)
 {
 	int cpu = smp_processor_id();
 	struct wlt_cpu *w = per_cpu_ptr(&wlt_cpu, cpu);
-	u64 now = sched_clock();
-	bool busy = !is_idle_task(next);
+	u64 now = sched_clock(), win = wlt_window_ns();
 
-	if (busy && !READ_ONCE(rt_window))
-		busy = !rt_prio(next->prio) && !dl_prio(next->prio);
+	if (w->task_in && now > w->task_in && wlt_counted(prev))
+		wlt_task_account(prev, cpu, w->task_in, now, win);
+	w->task_in = now;
 
-	wlt_account(w, cpu, now, wlt_window_ns());
-	WRITE_ONCE(w->busy_since, busy ? now : 0);
+	wlt_account(w, cpu, now, win);
+	WRITE_ONCE(w->busy_since, wlt_counted(next) ? now : 0);
 }
 
 /*
@@ -342,6 +448,8 @@ static void wlt_map_util_freq(void *unused, unsigned long util, unsigned long fr
 
 		wlt_read(cpu, now, win, &last, &cur);
 		act = div64_u64(max(last, cur) * cpu_cap, win);
+		if (now < READ_ONCE(per_cpu(wlt_cpu, cpu).pred_until))
+			act = max(act, min(READ_ONCE(per_cpu(wlt_cpu, cpu).pred), cpu_cap));
 		if (!rtw)
 			act += READ_ONCE(rq->avg_rt.util_avg);
 		act = wlt_apply_headroom(act, cpu_cap, hr);
